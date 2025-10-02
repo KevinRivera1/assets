@@ -2,129 +2,298 @@
 # setup_wsl_dev_env.sh
 # Automates the installation and configuration of a modern development environment on Windows with WSL2 + Ubuntu.
 
+# Activar buenas prácticas de scripting
 set -euo pipefail
 IFS=$'\n\t'
 
-# Colors for output
-RED="\e[31m"; GREEN="\e[32m"; YELLOW="\e[33m"; BLUE="\e[34m"; RESET="\e[0m"
+# Variables de configuración (personalizables)
+read -rp "Introduce tu correo electrónico de Git (Ejemplo: tu_email@ejemplo.com): " GIT_EMAIL
+GIT_EMAIL="${GIT_EMAIL:-tu_email@ejemplo.com}"
 
-echo -e "${BLUE}=== WSL2 + Ubuntu Dev Environment Setup ===${RESET}"
+read -rp "Introduce tu nombre de usuario de GitHub: " GIT_USER
+GIT_USER="${GIT_USER:-tu_usuario_github}"
 
-# Detect if running inside WSL
-if grep -qi microsoft /proc/version; then
-  echo -e "${GREEN}Running inside WSL. Skipping WSL installation...${RESET}"
-else
-  echo -e "${YELLOW}Installing WSL2 and Ubuntu from Windows...${RESET}"
-  powershell.exe -NoProfile -Command "wsl --install; wsl --set-default-version 2; wsl --install -d Ubuntu"
-  echo -e "${GREEN}WSL2 + Ubuntu instalado. Por favor reinicia tu equipo y ejecuta este script dentro de WSL nuevamente.${RESET}"
-  exit 0
-fi
+read -rp "Introduce el nombre de la clave SSH (Ejemplo: personal): " SSH_KEY_NAME
+SSH_KEY_NAME="${SSH_KEY_NAME:-personal}"
 
-# Prompt for user details
-read -rp "Ingrese su email (ej: tu_email@ejemplo.com): " EMAIL
-read -rp "Ingrese su GitHub username (exacto): " GITHUB_USER
-KEY_NAME="personal"
+read -rp "👉 Ingresa un nombre para tu Host SSH (ej: gh-personal, gitlab-work): " SSH_HOST_NAME
+SSH_HOST_NAME="${SSH_HOST_NAME:-gh-personal}"
 
-# 1️⃣ Actualizar e instalar dependencias
-echo -e "${BLUE}-> Actualizando paquetes APT...${RESET}"
-sudo apt update && sudo apt upgrade -y
 
-# Agregar PPA de Git
-sudo apt install -y software-properties-common apt-transport-https curl git gnupg2 lsb-release
-sudo add-apt-repository -y ppa:git-core/ppa
-sudo apt update && sudo apt upgrade -y
+BREW_PACKAGES=(starship lazygit fnm zoxide fzf carapace)
+APT_DEPENDENCIES=(curl git build-essential)
 
-# 2️⃣ Instalar Zsh y Oh My Zsh + plugins
-echo -e "${BLUE}-> Instalando Zsh y Oh My Zsh...${RESET}"
-sudo apt install -y zsh
+#ZSH_THEME="robbyrussell"
+ZSHRC_PATH="$HOME/.zshrc"
+SSH_DIR="$HOME/.ssh"
+ALLOWED_SIGNERS="$HOME/.config/git/allowed_signers"
+LOG_FILE="/tmp/install-wsl-ubuntu.log"
 
-# Instalar Oh My Zsh de forma no interactiva
-RUNZSH=no CHSH=no KEEP_ZSHRC=yes sh -c "$(curl -fsSL https://raw.githubusercontent.com/ohmyzsh/ohmyzsh/master/tools/install.sh)" --unattended
+# Colores para la salida
+GREEN='\033[0;32m'
+YELLOW='\033[1;33m'
+RED='\033[0;31m'
+BLUE='\033[1;34m'
+NC='\033[0m'
 
-# Plugins
-export ZSH_CUSTOM="${ZSH_CUSTOM:-$HOME/.oh-my-zsh/custom}"
-git clone https://github.com/zsh-users/zsh-autosuggestions.git "$ZSH_CUSTOM/plugins/zsh-autosuggestions"
-git clone https://github.com/zsh-users/zsh-syntax-highlighting.git "$ZSH_CUSTOM/plugins/zsh-syntax-highlighting"
-git clone https://github.com/zdharma-continuum/fast-syntax-highlighting.git "${ZSH_CUSTOM}/plugins/fast-syntax-highlighting"
-git clone --depth 1 https://github.com/marlonrichert/zsh-autocomplete.git "$ZSH_CUSTOM/plugins/zsh-autocomplete"
+# ---------------------- LOGGING ----------------------
+exec > >(tee -a "$LOG_FILE") 2>&1
 
-# Update ~/.zshrc plugins list
-echo -e "${BLUE}-> Agregando plugins a ~/.zshrc...${RESET}"
-if ! grep -q "plugins=(" ~/.zshrc; then
-  sed -i "/^export ZSH=/a plugins=(git zsh-autosuggestions zsh-syntax-highlighting fast-syntax-highlighting zsh-autocomplete)" ~/.zshrc
-else
-  sed -i "s/^plugins=.*/plugins=(git zsh-autosuggestions zsh-syntax-highlighting fast-syntax-highlighting zsh-autocomplete)/" ~/.zshrc
-fi
+# Función para mostrar mensajes con colores
+function print_message {
+    echo -e "${2}${1}${NC}"
+}
 
-# Cambiar shell por defecto
-echo -e "${BLUE}-> Cambiando shell por defecto a Zsh...${RESET}"
-chsh -s "$(which zsh)"
+function error_exit {
+    print_message "❌ Error: $1" "$RED"
+    exit 1
+}
 
-# 3️⃣ Instalar Homebrew y herramientas clave
-echo -e "${BLUE}-> Instalando Homebrew...${RESET}"
-NONINTERACTIVE=1 /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
+function run_command {
+    "$@" || error_exit "Fallo al ejecutar: $*"
+}
 
-eval "$(/home/linuxbrew/.linuxbrew/bin/brew shellenv)"
+# Comprobamos si estamos en un entorno WSL
+function check_wsl {
+    if grep -iq "microsoft" /proc/version || uname -r | grep -iq "microsoft"; then
+        print_message "✅ Entorno WSL detectado." "$GREEN"
+    else
+        print_message "✅ Entorno Linux nativo detectado." "$GREEN"
+    fi
+}
 
-echo -e "${BLUE}-> Instalando utilidades: starship, lazygit, fnm, zoxide, fzf...${RESET}"
-brew install starship lazygit fnm zoxide fzf
+# Verificación previa de Homebrew (macOS/WSL) y APT:
+function check_prerequisites {
+    command -v apt &> /dev/null || error_exit "'apt' no está disponible. Este script requiere un sistema basado en Debian/Ubuntu."
+    sudo -v || error_exit "Este script necesita permisos sudo."
+}
 
-echo 'eval "$(starship init zsh)"' >> ~/.zshrc
+# Función para actualizar el sistema
+function update_system {
+    print_message "Actualizando paquetes del sistema..." $YELLOW
+    sudo apt update && sudo apt upgrade -y
+}
 
-echo 'eval "$(fnm env --use-on-cd --shell zsh)"' >> ~/.zshrc
+# Función para actualizar git a la versión más actual
+update_git() {
+    print_message "🔧 Verificando y actualizando Git..." "$BLUE"
+    if ! git --version | grep -q "2.3[4-9]\|2.[4-9][0-9]"; then
+        sudo add-apt-repository ppa:git-core/ppa -y
+        sudo apt update && sudo apt install -y git
+    else
+        print_message "✔ Git ya está actualizado." "$GREEN"
+    fi
+}
 
-echo 'eval "$(zoxide init zsh)"' >> ~/.zshrc
+# Función para instalar dependencias necesarias (verifica si ya están instaladas)
+function install_dependencies {
+    print_message "📦 Instalando dependencias APT..." "$BLUE"
+    for pkg in "${APT_DEPENDENCIES[@]}"; do
+        if ! dpkg -l | grep -q "$pkg"; then
+            run_command sudo apt install -y "$pkg"
+        else
+            print_message "✔ $pkg ya está instalado." "$GREEN"
+        fi
+    done
+}
 
-echo 'eval "$(fzf --completion --key-bindings)"' >> ~/.zshrc
+# Función para instalar Homebrew
+function install_homebrew {
+    if ! command -v brew &> /dev/null; then
+        print_message "🍺 Instalando Homebrew..." "$BLUE"
+        NONINTERACTIVE=1 /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
+        echo 'eval "$(/home/linuxbrew/.linuxbrew/bin/brew shellenv)"' >> "$ZSHRC_PATH"
+        eval "$(/home/linuxbrew/.linuxbrew/bin/brew shellenv)"
+    else
+        print_message "✔ Homebrew ya está instalado." "$GREEN"
+    fi
+}
 
-# 4️⃣ Reload Zsh config y verificar versiones
-echo -e "${BLUE}-> Recargando configuración de Zsh...${RESET}"
-source ~/.zshrc
+# Función para instalar herramientas desde Homebrew
+function install_tools {
+    print_message "🔧 Instalando herramientas con Homebrew..." "$BLUE"
+    brew install "${BREW_PACKAGES[@]}"
+    
+    # Añadir configuraciones a .zshrc (idempotente)
+    grep -q 'starship init zsh' "$ZSHRC_PATH" || echo 'eval "$(starship init zsh)"' >> "$ZSHRC_PATH"
+    grep -q 'fnm env --use-on-cd --shell zsh' "$ZSHRC_PATH" || echo 'eval "$(fnm env --use-on-cd --shell zsh)"' >> "$ZSHRC_PATH"
+    grep -q 'zoxide init zsh' "$ZSHRC_PATH" || echo 'eval "$(zoxide init zsh)"' >> "$ZSHRC_PATH"
+    grep -q 'fzf --zsh' "$ZSHRC_PATH" || echo 'eval "$(fzf --zsh)"' >> "$ZSHRC_PATH"
+}
 
-echo -e "${BLUE}-> Versiones instaladas:${RESET}"
-zsh --version && git --version && brew --version && node --version || true
+# Función para configurar Zsh y Oh My Zsh
+function configure_zsh {
+    print_message "⚙️ Configurando Zsh y Oh My Zsh..." "$YELLOW"
 
-# 5️⃣ Configurar SSH y Git
-mkdir -p ~/.ssh ~/.config/git
-chmod 700 ~/.ssh
+    # Instalar zsh si no existe
+    if ! command -v zsh &>/dev/null; then
+        sudo apt install -y zsh
+    fi
 
-echo -e "${BLUE}-> Generando par de llaves SSH ed25519...${RESET}"
-ssh-keygen -t ed25519 -C "$EMAIL" -f ~/.ssh/$KEY_NAME -N ""
+    # Cambiar shell por defecto a zsh si aún no lo es
+    if [ "$SHELL" != "$(which zsh)" ]; then
+        chsh -s "$(which zsh)"
+    fi
 
-echo -e "${BLUE}-> Iniciando ssh-agent y agregando clave...${RESET}"
-eval "$(ssh-agent -s)"
-ssh-add ~/.ssh/$KEY_NAME
-
-# ~/.ssh/config
-echo -e "${BLUE}-> Creando ~/.ssh/config...${RESET}"
-cat <<EOF > ~/.ssh/config
-# Configuración para GitHub personal
-Host gh-personaldev
-  HostName github.com
-  User git
-  IdentityFile ~/.ssh/$KEY_NAME
+    # Si no existe un .zshrc, creamos uno mínimo para evitar menú interactivo
+    if [ ! -f "$HOME/.zshrc" ]; then
+        print_message "📝 Creando archivo .zshrc mínimo..." "$BLUE"
+        cat > "$HOME/.zshrc" <<'EOF'
+# Zsh configuration file created by setup script
+export ZSH="$HOME/.oh-my-zsh"
+ZSH_THEME="robbyrussell"
+plugins=(git)
+source $ZSH/oh-my-zsh.sh
 EOF
-chmod 600 ~/.ssh/config
+    fi
 
-# allowed_signers para commit signing
-PUBKEY=$(cat ~/.ssh/$KEY_NAME.pub)
-echo "$EMAIL ssh-ed25519 $PUBKEY" > ~/.config/git/allowed_signers
-chmod 600 ~/.config/git/allowed_signers
+    # Instalar Oh My Zsh si no existe
+    if [ ! -d "$HOME/.oh-my-zsh" ]; then
+        print_message "📥 Instalando Oh My Zsh..." "$BLUE"
+        RUNZSH=no KEEP_ZSHRC=yes \
+        sh -c "$(curl -fsSL https://raw.githubusercontent.com/ohmyzsh/ohmyzsh/master/tools/install.sh)"
+    else
+        print_message "✔ Oh My Zsh ya está instalado." "$GREEN"
+    fi
 
-# Git global config
-echo -e "${BLUE}-> Configurando Git global...${RESET}"
-git config --global user.name "$GITHUB_USER"
-git config --global user.email "$EMAIL"
-git config --global user.signingkey ~/.ssh/$KEY_NAME.pub
-git config --global gpg.format ssh
-git config --global commit.gpgsign true
-git config --global tag.gpgsign true
-git config --global gpg.ssh.allowedsignersfile ~/.config/git/allowed_signers
+    # Asegurar variable ZSH_CUSTOM
+    ZSH_CUSTOM="${ZSH_CUSTOM:-$HOME/.oh-my-zsh/custom}"
 
-# 6️⃣ Limpieza final
-echo -e "${BLUE}-> Limpiando caché de APT y Homebrew...${RESET}"
-sudo apt autoremove -y && sudo apt autoclean -y && sudo apt clean -y
-nbrew cleanup -n && brew cleanup && brew cleanup -s && brew autoremove || true
+    # Plugins a instalar
+    local plugins=(
+        "zsh-users/zsh-autosuggestions"
+        "zsh-users/zsh-syntax-highlighting"
+        "zdharma-continuum/fast-syntax-highlighting"
+        "marlonrichert/zsh-autocomplete"
+    )
 
-# Fin
-echo -e "${GREEN}=== ¡Instalación completa! Reinicia tu terminal y ¡a programar! 🎉${RESET}"
+    for plugin in "${plugins[@]}"; do
+        local plugin_name=$(basename "$plugin")
+        if [ ! -d "$ZSH_CUSTOM/plugins/$plugin_name" ]; then
+            print_message "📦 Instalando plugin: $plugin_name" "$BLUE"
+            git clone --depth 1 "https://github.com/$plugin.git" "$ZSH_CUSTOM/plugins/$plugin_name"
+        else
+            print_message "✔ Plugin $plugin_name ya instalado." "$GREEN"
+        fi
+    done
+
+    # Asegurar que los plugins estén en .zshrc (idempotente)
+    if ! grep -q "zsh-autosuggestions" "$HOME/.zshrc"; then
+        sed -i 's/^plugins=(git.*)/plugins=(git zsh-autosuggestions zsh-syntax-highlighting fast-syntax-highlighting zsh-autocomplete)/' "$HOME/.zshrc"
+    fi
+
+    print_message "✅ Zsh configurado con éxito." "$GREEN"
+}
+
+# Función para generar llaves SSH
+function generate_ssh_keys() {
+    if [ ! -f "$SSH_DIR/$SSH_KEY_NAME" ]; then
+        print_message "🔑 Generando clave SSH..." "$BLUE"
+        mkdir -p "$SSH_DIR" ~/.config/git
+        chmod 700 "$SSH_DIR"
+        ssh-keygen -t ed25519 -C "$GIT_EMAIL" -f "$SSH_DIR/$SSH_KEY_NAME" -N ""
+        eval "$(ssh-agent -s)"
+        ssh-add "$SSH_DIR/$SSH_KEY_NAME"
+    else
+        print_message "✔ Clave SSH ya existe: $SSH_KEY_NAME" "$GREEN"
+    fi
+}
+
+# Función para configurar Git
+function configure_git {
+    print_message "⚙️ Configurando Git y firma SSH..." "$BLUE"
+    git config --global user.email "$GIT_EMAIL"
+    git config --global user.name "$GIT_USER"
+    git config --global user.signingkey "$SSH_DIR/$SSH_KEY_NAME.pub"
+    git config --global gpg.format ssh
+    git config --global commit.gpgsign true
+    git config --global tag.gpgsign true
+    git config --global gpg.ssh.allowedsignersfile "$ALLOWED_SIGNERS"
+
+    mkdir -p "$(dirname "$ALLOWED_SIGNERS")"
+    touch "$ALLOWED_SIGNERS"
+    chmod 600 "$ALLOWED_SIGNERS"
+
+    PUB_CONTENT=$(cat "$SSH_DIR/$SSH_KEY_NAME.pub")
+    PUB_PART=$(echo "$PUB_CONTENT" | awk '{print $2}')
+    if ! grep -q "$PUB_PART" "$ALLOWED_SIGNERS"; then
+        echo "$GIT_EMAIL $PUB_CONTENT" >> "$ALLOWED_SIGNERS"
+    else
+	    print_message "✔ Clave ya está en allowed_signers." "$GREEN"
+    fi
+}
+
+function add_ssh_host {
+  # Crear directorio .ssh si no existe
+  mkdir -p "$SSH_DIR"
+  chmod 700 "$SSH_DIR"
+
+  # Crear config si no existe
+  touch "$SSH_DIR/config"
+
+  # Verificar si el host ya existe
+  if grep -q "Host $SSH_HOST_NAME" "$SSH_DIR/config" 2>/dev/null; then
+    echo "⚠️ El host '$SSH_HOST_NAME' ya existe en $SSH_DIR/config"
+    return 1
+  fi
+
+  # Agregar bloque dinámico
+  cat >> "$SSH_DIR/config" << EOF
+
+Host $SSH_HOST_NAME
+    HostName github.com
+    User git
+    IdentityFile $SSH_DIR/$SSH_KEY_NAME
+    IdentitiesOnly yes
+EOF
+
+  chmod 600 "$SSH_DIR/config"
+  echo "✅ Host '$SSH_HOST_NAME' agregado a $SSH_DIR/config"
+}
+
+# Función para limpiar el sistema
+function cleanup_system {
+    print_message "🧹 Limpiando sistema..." "$BLUE"
+    sudo apt autoremove -y
+    sudo apt autoclean -y
+    sudo apt clean -y
+    if command -v brew &> /dev/null; then
+	    brew cleanup -n
+	    brew autoremove
+	    brew cleanup
+        brew cleanup -s
+    fi
+}
+
+# Función para mostrar mensaje de éxito
+function final_message {
+    print_message "✅ ¡Configuración completada exitosamente!" "$GREEN"
+    echo -e "\nResumen:"
+    echo "  Usuario Git:     $GIT_USER"
+    echo "  Correo Git:      $GIT_EMAIL"
+    echo "  Clave SSH:       $SSH_DIR/$SSH_KEY_NAME"
+    echo "  Allowed Signers: $ALLOWED_SIGNERS"
+    echo -e "\n🔗 Agrega esta clave pública en GitHub/GitLab:\n"
+    cat "$SSH_DIR/$SSH_KEY_NAME.pub"
+    echo -e "\n📝 Log completo: $LOG_FILE"
+}
+
+# Función principal que coordina todas las tareas
+function main {
+    check_wsl
+    check_prerequisites
+    update_system
+    update_git
+    install_dependencies
+    install_homebrew
+    install_tools
+    configure_zsh
+    generate_ssh_keys
+    configure_git
+    add_ssh_host
+    cleanup_system
+    final_message
+}
+
+# Ejecutar la función principal
+main
